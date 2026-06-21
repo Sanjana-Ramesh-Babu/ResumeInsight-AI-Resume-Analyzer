@@ -154,9 +154,11 @@ ResumeInsight/
 
 ## Security Notes
 
-- Resume PDFs in `Uploaded_Resumes/` are **not** uploaded to GitHub
+- Resume PDFs in `App/Uploaded_Resumes/` are **not** uploaded to GitHub
+- Local configuration files like `App/.env` are ignored by git and should never be committed
 - MySQL data lives in your local database only
 - Keep `App/.env` private at all times
+- This repository only stores code and documentation, not passwords or uploaded resume files
 
 ## License
 

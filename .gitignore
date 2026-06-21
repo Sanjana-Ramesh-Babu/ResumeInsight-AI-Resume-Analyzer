@@ -20,8 +20,7 @@ build/
 App/.env
 
 # Uploaded resumes — keep private
-App/Uploaded_Resumes/*.pdf
-App/Uploaded_Resumes/*.PDF
+App/Uploaded_Resumes/
 
 # OS / editor
 .DS_Store

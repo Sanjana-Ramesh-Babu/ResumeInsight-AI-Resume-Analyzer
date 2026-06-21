@@ -45,24 +45,7 @@ def get_csv_download_link(df,filename,text):
     return href
 
 
-# Reads Pdf file and check_extractable
-def pdf_reader(file):
-    resource_manager = PDFResourceManager()
-    fake_file_handle = io.StringIO()
-    converter = TextConverter(resource_manager, fake_file_handle, laparams=LAParams())
-    page_interpreter = PDFPageInterpreter(resource_manager, converter)
-    with open(file, 'rb') as fh:
-        for page in PDFPage.get_pages(fh,
-                                      caching=True,
-                                      check_extractable=True):
-            page_interpreter.process_page(page)
-            print(page)
-        text = fake_file_handle.getvalue()
-
-    ## close open handles
-    converter.close()
-    fake_file_handle.close()
-    return text
+# PDF reading is now handled by multithreaded pdf_threading module
 
 
 # show uploaded file path to view pdf_display
@@ -90,40 +73,38 @@ def course_recommender(course_list):
     return rec_course
 
 
-###### Database Stuffs ######
-
-
-# sql connector
-connection = pymysql.connect(
-    host=os.getenv('MYSQL_HOST', 'localhost'),
-    user=os.getenv('MYSQL_USER', 'root'),
-    password=os.getenv('MYSQL_PASSWORD', ''),
-    db=os.getenv('MYSQL_DATABASE', 'cv'),
-)
-cursor = connection.cursor()
+###### Multithreading Setup ######
+# Import multithreading modules
+from db_threading import init_database, get_database
+from pdf_threading import get_parallel_analyzer
+from api_threading import get_async_sysinfo, get_geolocation
 
 ADMIN_USERNAME = os.getenv('ADMIN_USERNAME', 'admin')
 ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '')
 
+# Initialize multithreaded database at startup
+def init_db():
+    init_database(
+        host=os.getenv('MYSQL_HOST', 'localhost'),
+        user=os.getenv('MYSQL_USER', 'root'),
+        password=os.getenv('MYSQL_PASSWORD', ''),
+        database=os.getenv('MYSQL_DATABASE', 'cv'),
+        pool_size=3
+    )
 
-# inserting miscellaneous data, fetched results, prediction and recommendation into user_data table
+# inserting miscellaneous data using multithreaded database
 def insert_data(sec_token,ip_add,host_name,dev_user,os_name_ver,latlong,city,state,country,act_name,act_mail,act_mob,name,email,res_score,timestamp,no_of_pages,reco_field,cand_level,skills,recommended_skills,courses,pdf_name):
-    DB_table_name = 'user_data'
-    insert_sql = "insert into " + DB_table_name + """
-    values (0,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+    db = get_database()
+    insert_sql = "insert into user_data values (0,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
     rec_values = (str(sec_token),str(ip_add),host_name,dev_user,os_name_ver,str(latlong),city,state,country,act_name,act_mail,act_mob,name,email,str(res_score),timestamp,str(no_of_pages),reco_field,cand_level,skills,recommended_skills,courses,pdf_name)
-    cursor.execute(insert_sql, rec_values)
-    connection.commit()
+    db.execute_update(insert_sql, rec_values)
 
-
-# inserting feedback data into user_feedback table
+# inserting feedback data using multithreaded database
 def insertf_data(feed_name,feed_email,feed_score,comments,Timestamp):
-    DBf_table_name = 'user_feedback'
-    insertfeed_sql = "insert into " + DBf_table_name + """
-    values (0,%s,%s,%s,%s,%s)"""
+    db = get_database()
+    insertfeed_sql = "insert into user_feedback values (0,%s,%s,%s,%s,%s)"
     rec_values = (feed_name, feed_email, feed_score, comments, Timestamp)
-    cursor.execute(insertfeed_sql, rec_values)
-    connection.commit()
+    db.execute_update(insertfeed_sql, rec_values)
 
 
 ###### Setting Page Configuration (favicon, Logo, Title) ######
@@ -282,16 +263,12 @@ def run():
     """, unsafe_allow_html=True)
 
     ###### Creating Database and Table ######
-
-
-    # Create the DB
-    db_sql = """CREATE DATABASE IF NOT EXISTS CV;"""
-    cursor.execute(db_sql)
-
-
-    # Create table user_data and user_feedback
-    DB_table_name = 'user_data'
-    table_sql = "CREATE TABLE IF NOT EXISTS " + DB_table_name + """
+    # Initialize multithreaded database with connection pooling
+    init_db()
+    
+    # Create tables
+    db = get_database()
+    table_sql = """CREATE TABLE IF NOT EXISTS user_data 
                     (ID INT NOT NULL AUTO_INCREMENT,
                     sec_token varchar(20) NOT NULL,
                     ip_add varchar(50) NULL,
@@ -317,59 +294,58 @@ def run():
                     Recommended_courses BLOB NOT NULL,
                     pdf_name varchar(50) NOT NULL,
                     PRIMARY KEY (ID)
-                    );
-                """
-    cursor.execute(table_sql)
-
-
-    DBf_table_name = 'user_feedback'
-    tablef_sql = "CREATE TABLE IF NOT EXISTS " + DBf_table_name + """
+                    )"""
+    db.execute_update(table_sql, ())
+    
+    tablef_sql = """CREATE TABLE IF NOT EXISTS user_feedback 
                     (ID INT NOT NULL AUTO_INCREMENT,
-                        feed_name varchar(50) NOT NULL,
-                        feed_email VARCHAR(50) NOT NULL,
-                        feed_score VARCHAR(5) NOT NULL,
-                        comments VARCHAR(100) NULL,
-                        Timestamp VARCHAR(50) NOT NULL,
-                        PRIMARY KEY (ID)
-                    );
-                """
-    cursor.execute(tablef_sql)
+                    feed_name varchar(50) NOT NULL,
+                    feed_email VARCHAR(50) NOT NULL,
+                    feed_score VARCHAR(5) NOT NULL,
+                    comments VARCHAR(100) NULL,
+                    Timestamp VARCHAR(50) NOT NULL,
+                    PRIMARY KEY (ID)
+                    )"""
+    db.execute_update(tablef_sql, ())
 
 
     ###### CODE FOR CLIENT SIDE (USER) ######
 
     if choice == 'User':
         
-        # Collecting Miscellaneous Information
+        # Start async system info collection (happens in background)
+        async_sysinfo = get_async_sysinfo()
+        geo = get_geolocation()
+        
+        sysinfo_future = async_sysinfo.get_system_info_async()
+        location_future = geo.get_location_async()
+        
+        # Collect user input while system info is being gathered
         act_name = st.text_input('Name*')
         act_mail = st.text_input('Mail*')
         act_mob  = st.text_input('Mobile Number*')
         sec_token = secrets.token_urlsafe(12)
-        host_name = socket.gethostname()
-        ip_add = socket.gethostbyname(host_name)
-        dev_user = os.getlogin()
-        os_name_ver = platform.system() + " " + platform.release()
-        g = geocoder.ip('me')
-        latlong = g.latlng
-        geolocator = Nominatim(user_agent="resume_analyzer")
-        try:
-            if latlong and latlong != [0.0, 0.0]:
-                location = geolocator.reverse(latlong, language='en')
-                address = location.raw['address']
-                city = address.get('city', '')
-                state = address.get('state', '')
-                country = address.get('country', '')
+        
+        # Get async results
+        sysinfo = sysinfo_future.result() or {}
+        location = location_future.result() or {}
+
+        host_name = sysinfo.get('hostname', '')
+        ip_add = sysinfo.get('ip_address', '')
+        dev_user = sysinfo.get('user', '')
+        os_name_ver = f"{sysinfo.get('os', '')} {sysinfo.get('os_version', '')}".strip()
+        latlong = location.get('latlong', [0, 0]) if isinstance(location, dict) else [0, 0]
+        # Get address from coordinates
+        if latlong and latlong != [0.0, 0.0]:
+            address_data = geo.get_address_from_coords(tuple(latlong))
+            if address_data:
+                city = address_data.get('city', 'Unknown')
+                state = address_data.get('state', 'Unknown')
+                country = address_data.get('country', 'Unknown')
             else:
                 city = state = country = "Unknown"
-        except:
-            city = state = country = "Unavailable"
-        address = location.raw['address']
-        cityy = address.get('city', '')
-        statee = address.get('state', '')
-        countryy = address.get('country', '')  
-        city = cityy
-        state = statee
-        country = countryy
+        else:
+            city = state = country = "Unknown"
 
 
         # Upload Resume
@@ -378,22 +354,25 @@ def run():
         ## file upload in pdf format
         pdf_file = st.file_uploader("Choose your Resume", type=["pdf"])
         if pdf_file is not None:
-            with st.spinner('ResumeInsight is analyzing your resume...'):
-                time.sleep(4)
-        
-            ### saving the uploaded resume to folder
-            save_image_path = './Uploaded_Resumes/'+pdf_file.name
+            save_dir = './Uploaded_Resumes'
+            if not os.path.exists(save_dir):
+                os.makedirs(save_dir, exist_ok=True)
+
+            save_image_path = os.path.join(save_dir, pdf_file.name)
             pdf_name = pdf_file.name
             with open(save_image_path, "wb") as f:
                 f.write(pdf_file.getbuffer())
             show_pdf(save_image_path)
 
-            ### parsing and extracting whole resume 
-            resume_data = ResumeParser(save_image_path).get_extracted_data()
+            with st.spinner('ResumeInsight is analyzing your resume...'):
+                # Use parallel analyzer (reads and parses simultaneously)
+                analyzer = get_parallel_analyzer()
+                resume_data = analyzer.analyze_single_resume(save_image_path)
+
             if resume_data:
                 
-                ## Get the whole resume data into resume_text
-                resume_text = pdf_reader(save_image_path)
+                ## Get the whole resume data from analyzer
+                resume_text = resume_data.get('raw_text', '')
 
                 ## Showing Analyzed data from (resume_data)
                 st.header("**Resume Analysis 🤘**")
@@ -726,27 +705,25 @@ def run():
 
 
         # query to fetch data from user feedback table
-        query = 'select * from user_feedback'        
-        plotfeed_data = pd.read_sql(query, connection)                        
-
+        db = get_database()
+        query = 'select * from user_feedback'
+        plotfeed_data = db.execute_query(query) or []
+        plotfeed_data = pd.DataFrame(plotfeed_data, columns=['ID','Name','Email','Feedback Score','Comments','Timestamp'])
 
         # fetching feed_score from the query and getting the unique values and total value count 
-        labels = plotfeed_data.feed_score.unique()
-        values = plotfeed_data.feed_score.value_counts()
-
+        labels = plotfeed_data['Feedback Score'].unique()
+        values = plotfeed_data['Feedback Score'].value_counts()
 
         # plotting pie chart for user ratings
         st.subheader("**Past User Rating's**")
         fig = px.pie(values=values, names=labels, title="Chart of User Rating Score From 1 - 5", color_discrete_sequence=['#4f46e5', '#06b6d4', '#10b981', '#f59e0b', '#8b5cf6'])
         st.plotly_chart(fig)
 
-
         #  Fetching Comment History
-        cursor.execute('select feed_name, comments from user_feedback')
-        plfeed_cmt_data = cursor.fetchall()
+        comments_data = db.execute_query('select feed_name, comments from user_feedback') or []
 
         st.subheader("**User Comment's**")
-        dff = pd.DataFrame(plfeed_cmt_data, columns=['User', 'Comment'])
+        dff = pd.DataFrame(comments_data, columns=['User', 'Comment'])
         st.dataframe(dff, width=1000)
 
     
@@ -787,10 +764,10 @@ def run():
             
             ## Credentials 
             if ad_user == ADMIN_USERNAME and ad_password == ADMIN_PASSWORD:
+                db = get_database()
                 
                 ### Fetch miscellaneous data from user_data(table) and convert it into dataframe
-                cursor.execute('''SELECT ID, ip_add, resume_score, convert(Predicted_Field using utf8), convert(User_level using utf8), city, state, country from user_data''')
-                datanalys = cursor.fetchall()
+                datanalys = db.execute_query('SELECT ID, ip_add, resume_score, convert(Predicted_Field using utf8), convert(User_level using utf8), city, state, country from user_data') or []
                 plot_data = pd.DataFrame(datanalys, columns=['Idt', 'IP_add', 'resume_score', 'Predicted_Field', 'User_Level', 'City', 'State', 'Country'])
                 
                 ### Total Users Count with a Welcome Message
@@ -798,8 +775,7 @@ def run():
                 st.success("Welcome Admin! Total %d " % values + " User's Have Used ResumeInsight : )")                
                 
                 ### Fetch user data from user_data(table) and convert it into dataframe
-                cursor.execute('''SELECT ID, sec_token, ip_add, act_name, act_mail, act_mob, convert(Predicted_Field using utf8), Timestamp, Name, Email_ID, resume_score, Page_no, pdf_name, convert(User_level using utf8), convert(Actual_skills using utf8), convert(Recommended_skills using utf8), convert(Recommended_courses using utf8), city, state, country, latlong, os_name_ver, host_name, dev_user from user_data''')
-                data = cursor.fetchall()                
+                data = db.execute_query('SELECT ID, sec_token, ip_add, act_name, act_mail, act_mob, convert(Predicted_Field using utf8), Timestamp, Name, Email_ID, resume_score, Page_no, pdf_name, convert(User_level using utf8), convert(Actual_skills using utf8), convert(Recommended_skills using utf8), convert(Recommended_courses using utf8), city, state, country, latlong, os_name_ver, host_name, dev_user from user_data') or []                
 
                 st.header("**User's Data**")
                 df = pd.DataFrame(data, columns=['ID', 'Token', 'IP Address', 'Name', 'Mail', 'Mobile Number', 'Predicted Field', 'Timestamp',
@@ -814,22 +790,20 @@ def run():
                 st.markdown(get_csv_download_link(df,'User_Data.csv','Download Report'), unsafe_allow_html=True)
 
                 ### Fetch feedback data from user_feedback(table) and convert it into dataframe
-                cursor.execute('''SELECT * from user_feedback''')
-                data = cursor.fetchall()
+                data = db.execute_query('SELECT * from user_feedback') or []
 
                 st.header("**User's Feedback Data**")
                 df = pd.DataFrame(data, columns=['ID', 'Name', 'Email', 'Feedback Score', 'Comments', 'Timestamp'])
                 st.dataframe(df)
 
                 ### query to fetch data from user_feedback(table)
-                query = 'select * from user_feedback'
-                plotfeed_data = pd.read_sql(query, connection)                        
+                plotfeed_data = pd.DataFrame(data, columns=['ID', 'Name', 'Email', 'Feedback Score', 'Comments', 'Timestamp'])
 
                 ### Analyzing All the Data's in pie charts
 
                 # fetching feed_score from the query and getting the unique values and total value count 
-                labels = plotfeed_data.feed_score.unique()
-                values = plotfeed_data.feed_score.value_counts()
+                labels = plotfeed_data['Feedback Score'].unique()
+                values = plotfeed_data['Feedback Score'].value_counts()
                 
                 # Pie chart for user ratings
                 st.subheader("**User Rating's**")
